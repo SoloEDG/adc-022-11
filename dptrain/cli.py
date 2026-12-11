@@ -11,7 +11,7 @@ from .account import Accountant
 from .data import Dataset, synthetic
 from .engine import Engine, EngineConfig, InjectedFailure
 from .process_engine import ProcessEngine, ProcConfig, ProcessError
-from .state import load as load_checkpoint
+from .state import CheckpointError, load_executable, migrate_file
 
 
 def _dataset(args):
@@ -39,8 +39,16 @@ def _engine(args):
     engine = Engine(data, params.flat(), cfg)
     if args.load:
         state = engine.load(args.load)
-        print(json.dumps({"loaded": args.load, "step": state["step"],
-                          "spent_epsilon": state["spent_epsilon"]}), file=sys.stderr)
+        note = {
+            "loaded": args.load,
+            "format_version": state["version"],
+            "step": state["step"],
+            "spent_epsilon": state["spent_epsilon"],
+            "momentum_available": engine.momentum_available,
+        }
+        if state.get("migration"):
+            note["migrated_from"] = state["migration"]["from_version"]
+        print(json.dumps(note, sort_keys=True), file=sys.stderr)
     return engine
 
 
@@ -107,16 +115,53 @@ def cmd_train(args):
 
 
 def cmd_audit(args):
-    state = load_checkpoint(args.checkpoint)
+    try:
+        state = load_executable(args.checkpoint)
+    except CheckpointError as exc:
+        print(json.dumps({"checkpoint": args.checkpoint, "error": str(exc)},
+                         sort_keys=True))
+        return 2
     report = {
         "checkpoint": args.checkpoint,
+        "version": state["version"],
+        "source_version": state["version"],
+        "step": state["step"],
+        "spent_epsilon": state["spent_epsilon"],
+        "params_norm": float(np.linalg.norm(state["params"])),
+        "momentum_norm": float(np.linalg.norm(state["momentum"])),
+        "momentum_available": state["optimizer"].get("momentum_available", True),
+        "delta": state["ledger"].get("delta", args.delta),
+        "ledger": state["ledger"],
+        "migration": state.get("migration"),
+    }
+    print(json.dumps(report, sort_keys=True))
+    return 0
+
+
+def cmd_migrate(args):
+    try:
+        state = migrate_file(
+            args.legacy,
+            args.out,
+            config={"q": float(args.batch) / float(args.n),
+                    "sigma": args.sigma, "delta": args.delta,
+                    "batch": args.batch, "seed": args.seed},
+            dataset_n=args.n,
+            model={"classes": args.classes, "dim": args.dim, "n": args.n},
+        )
+    except CheckpointError as exc:
+        print(json.dumps({"legacy": args.legacy, "out": args.out, "error": str(exc)},
+                         sort_keys=True))
+        return 2
+    print(json.dumps({
+        "legacy": args.legacy,
+        "out": args.out,
         "version": state["version"],
         "step": state["step"],
         "spent_epsilon": state["spent_epsilon"],
         "params_norm": float(np.linalg.norm(state["params"])),
-        "delta": args.delta,
-    }
-    print(json.dumps(report, sort_keys=True))
+        "migration": state["migration"],
+    }, sort_keys=True))
     return 0
 
 
@@ -184,6 +229,11 @@ def build_parser():
     a.add_argument("--checkpoint", required=True)
     a.add_argument("--delta", type=float, default=1e-5)
     a.set_defaults(func=cmd_audit)
+
+    m = sub.add_parser("migrate", parents=[common])
+    m.add_argument("--legacy", required=True, help="legacy v1 checkpoint (.npz)")
+    m.add_argument("--out", required=True, help="destination for the full v2 checkpoint")
+    m.set_defaults(func=cmd_migrate)
 
     n = sub.add_parser("noise")
     n.add_argument("--seed", type=int, default=7)

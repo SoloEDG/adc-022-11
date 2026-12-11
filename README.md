@@ -15,7 +15,40 @@ python3 -m dptrain train --steps 8 --batch 64 --workers 1 --chunks 0 \
     --sigma 0.1 --clip 1.0 --lr 0.5 --seed 7 --save /tmp/dp.npz
 python3 -m dptrain audit --checkpoint /tmp/dp.npz --delta 1e-5
 python3 -m dptrain epsilon --q 0.125 --sigma 0.1 --steps 8 --delta 1e-5
+
+# legacy v1 -> full v2 checkpoint
+python3 -m dptrain migrate --legacy legacy/run-a-v1.npz \
+    --out /tmp/run-a-v2.npz --n 512 --classes 16 --dim 8
+python3 -m dptrain train --steps 3 --load legacy/run-a-v1.npz --json
 ```
+
+## 检查点与旧格式迁移
+
+`state` 现在有两种格式：
+
+| 版本 | 内容 |
+|---|---|
+| v1（旧） | 参数向量、优化步号、当时报告的 ε；运行配置在同名 `.json` 旁注里 |
+| v2（新） | 参数、动量、优化器计数、采样器 RNG/排列、完整账户快照与账本 |
+
+`Engine.save` 写 v2；`Engine.load` 读 v1 或 v2，**先完整校验再整体提交**，因此
+被拒绝的文件不会改动任何在线状态。
+
+迁移语义：
+
+* 参数与步号原样恢复；
+* v1 没有动量，缺失的动量被**显式定义为 0**，并在检查点里写明
+  （`momentum_available=false`、`momentum_semantics`）。`beta=0` 时动量不影响后续
+  更新，续训逐位一致；`beta>0` 时零动量是可审计的显式假设，而不是静默清零；
+* 账本由采样器按步号重放重建（含最后一批的短批 q），报告的 ε 取
+  “旧文件已花的 ε、按记录的 q/σ/δ 与步数重算的值、逐步 RDP 重放值”三者最大值，
+  永不低报；恢复后的账户以该值为单调下限，任何后续 `restore` 都不会让 ε 回落；
+* 版本不符、截断、字段冲突（旁注与归档内字段矛盾、ε 双字段不一致、步号超过
+  记录的计划长度、q 与 batch/n 不符）一律抛出 `CheckpointError`。
+
+`legacy/run-a-v1.npz` 由旧写入器格式生成，`legacy/variants/` 下是截断、字段冲突、
+版本不符三个拒收变体。验收口径：迁移后续训 3 步与同参数同计划的连续运行最大差
+≤ 1e-12；迁移中位耗时 ≤ 10 ms；v2 检查点 ≤ 256 KiB。
 
 ## 训练语义
 
@@ -43,7 +76,7 @@ python3 -m dptrain epsilon --q 0.125 --sigma 0.1 --steps 8 --delta 1e-5
 | `merge` | 跨进程贡献汇合 | 步骤版本 |
 | `commit` | 动量与参数更新 | 模型版本 |
 | `account` | RDP 入账与报告 | 账本 |
-| `state` | 检查点持久化 | 快照版本 |
+| `state` | 检查点持久化与 v1 迁移 | 快照版本（v1 只读 / v2 全状态） |
 
 各模块只通过公开函数/不可变消息交接，CLI 与测试是调用方。真实 2 进程路径
 由 `--workers 2`（数据并行）或 `--mode shard --workers 2`（参数分片）触发。

@@ -14,8 +14,8 @@ from .account import Accountant
 from .commit import SGD
 from .data import Dataset
 from .plan import FixedBatchSampler
-from .state import load as load_checkpoint_file
-from .state import save as save_checkpoint_file
+from .state import STATE_VERSION, load_executable
+from .state import save_state as save_checkpoint_file
 from .types import Contribution, StepPlan, StepResult
 
 
@@ -48,6 +48,9 @@ class Engine:
         self.accountant = accountant or Accountant(
             delta=config.delta, sigma=config.sigma, q_default=float(config.batch) / len(dataset)
         )
+        # Filled in by load(); kept for audits of a restored run.
+        self.loaded = None
+        self.momentum_available = True
 
     # ------------------------------------------------------------------
     # plans and workers
@@ -235,19 +238,104 @@ class Engine:
     # checkpoint / report
     # ------------------------------------------------------------------
     def save(self, path) -> None:
-        save_checkpoint_file(
-            path,
-            params=self.optimizer.params,
-            step=self.optimizer.step,
-            spent_epsilon=self.accountant.epsilon(),
-            extra={"seed": self.config.seed, "batch": self.config.batch},
-        )
+        """Write a full v2 checkpoint (parameters, momentum, sampler, ledger)."""
+        state = {
+            "version": STATE_VERSION,
+            "params": self.optimizer.params,
+            "momentum": self.optimizer.momentum,
+            "step": self.optimizer.step,
+            "spent_epsilon": self.accountant.epsilon(),
+            "optimizer": {
+                "step": self.optimizer.step,
+                "version": self.optimizer.version,
+                "lr": self.optimizer.lr,
+                "beta": self.optimizer.beta,
+                "momentum_available": self.momentum_available,
+                "momentum_semantics": ("restored" if self.momentum_available
+                                       else "zero-initialized: source checkpoint had no momentum"),
+            },
+            "sampler": self.sampler.state(),
+            "accountant": self.accountant.snapshot(),
+            "ledger": self.accountant.ledger(),
+            "config": {
+                "steps": self.config.steps,
+                "batch": self.config.batch,
+                "seed": self.config.seed,
+                "sigma": self.config.sigma,
+                "delta": self.config.delta,
+                "clip": self.config.clip,
+                "lr": self.config.lr,
+                "beta": self.config.beta,
+                "mode": self.config.mode,
+                "workers": self.config.workers,
+            },
+            "model": {
+                "classes": int(self.dataset.classes),
+                "dim": int(self.dataset.dim),
+                "n": len(self.dataset),
+            },
+            "extra": {"seed": self.config.seed, "batch": self.config.batch},
+            "migration": self.loaded.get("migration") if self.loaded else None,
+        }
+        save_checkpoint_file(path, state)
 
     def load(self, path) -> dict:
-        state = load_checkpoint_file(path)
-        self.optimizer.params = np.asarray(state["params"], dtype=np.float64).copy()
-        self.optimizer.step = int(state["step"])
-        self.optimizer.version += 1
+        """Restore a v1 or v2 checkpoint transactionally.
+
+        The whole file is read, validated and migrated before anything is
+        assigned, so a rejected file leaves the live optimizer, sampler and
+        accountant untouched.
+        """
+        state = load_executable(
+            path,
+            dataset_n=len(self.dataset),
+            model={
+                "classes": int(self.dataset.classes),
+                "dim": int(self.dataset.dim),
+                "n": len(self.dataset),
+            },
+            fallback_config={
+                "q": float(self.config.batch) / float(len(self.dataset)),
+                "sigma": self.config.sigma,
+                "delta": self.config.delta,
+                "batch": self.config.batch,
+                "seed": self.config.seed,
+            },
+        )
+        params = np.asarray(state["params"], dtype=np.float64).copy()
+        momentum = np.asarray(state["momentum"], dtype=np.float64).copy()
+        if momentum.shape != params.shape:
+            raise ValueError("checkpoint momentum shape does not match parameters")
+        step = int(state["step"])
+        if step < 0:
+            raise ValueError("checkpoint step must be non-negative")
+        if len(self.dataset) < self.config.batch:
+            raise ValueError("dataset is smaller than the configured batch")
+        # Stage every component in private objects first; only a fully
+        # successful restore is assigned to the live engine.
+        sampler = FixedBatchSampler(self.sampler.n, self.sampler.batch_size, self.sampler.seed)
+        sampler.load_state(state["sampler"])
+        if sampler.n != len(self.dataset):
+            raise ValueError("checkpoint sampler size does not match the dataset")
+        accountant = Accountant(
+            delta=self.accountant.delta, sigma=self.accountant.sigma,
+            q_default=self.accountant.q_default, orders=self.accountant.orders)
+        accountant.restore(state["accountant"])
+        optimizer_version = int(state["optimizer"].get("version", self.optimizer.version))
+        optimizer_lr = float(state["optimizer"].get("lr", self.optimizer.lr))
+        optimizer_beta = float(state["optimizer"].get("beta", self.optimizer.beta))
+        momentum_available = bool(state["optimizer"].get("momentum_available", True))
+        # Commit.
+        self.optimizer.params = params
+        self.optimizer.momentum = momentum
+        self.optimizer.step = step
+        self.optimizer.version = optimizer_version
+        self.optimizer.lr = optimizer_lr
+        self.optimizer.beta = optimizer_beta
+        self.sampler = sampler
+        self.accountant = accountant
+        self.momentum_available = momentum_available
+        self.loaded = state
         return state
 
     def report(self) -> dict:
@@ -257,6 +345,7 @@ class Engine:
             "params_norm": float(np.linalg.norm(self.optimizer.params)),
             "sampler_epoch": self.sampler._epoch,
             "sampler_pos": self.sampler._pos,
+            "momentum_available": self.momentum_available,
         })
         return rep
 

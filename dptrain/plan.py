@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import List
 
 import numpy as np
+import numpy.random  # noqa: F401  (eager: keeps first sampler use cheap)
 
 from .types import SampleRef, StepPlan
 

@@ -22,7 +22,6 @@ from . import noise as noise_mod
 from .account import Accountant
 from .data import Dataset
 from .plan import FixedBatchSampler
-from .state import FORMAT_VERSION, load as load_v1, save as save_v1
 from .types import StepPlan
 
 

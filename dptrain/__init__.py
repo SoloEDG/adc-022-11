@@ -10,4 +10,4 @@ All numerics are float64 and every stage has a public, independent entry point s
 the chain can be compared with a dense reference implementation.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
